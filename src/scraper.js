@@ -190,7 +190,7 @@ async function getDownloadLink(md5) {
   console.log(`[Download] Fetching ads page: ${adsUrl}`);
 
   const res = await proxyFetch(adsUrl, { headers: DEFAULT_HEADERS, redirect: 'follow' });
-  if (!res.ok) throw new Error(`Ads page failed: ${res.status}`);
+  if (!res.ok) throw new Error(`ads page (stage 1) returned HTTP ${res.status} ${res.statusText || ''} for md5=${String(md5).slice(0, 8)}`);
   const html = await res.text();
   const $ = cheerio.load(html);
 
@@ -202,7 +202,7 @@ async function getDownloadLink(md5) {
     }
   });
 
-  if (!getLink) throw new Error('Could not find download link on ads page');
+  if (!getLink) throw new Error(`ads page contained no get.php download link for md5=${String(md5).slice(0, 8)} (upstream bot-check or page layout change)`);
 
   if (!getLink.startsWith('http')) {
     getLink = `${LIBGEN_BASE}/${getLink.replace(/^\//, '')}`;
@@ -212,38 +212,60 @@ async function getDownloadLink(md5) {
   return getLink;
 }
 
+const DOWNLOAD_MAX_ATTEMPTS = 3;
+const DOWNLOAD_RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function downloadBackoffMs(attempt) {
+  return 1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
+}
+
 /**
  * Download a book via libgen: ads.php → get.php → CDN stream
  * @param {string} md5 - The book's MD5 hash
  * @returns {Promise<{response: Response|null, error: string|null}>}
  */
 async function fetchDownload(md5) {
-  try {
-    const getLink = await getDownloadLink(md5);
+  const short = String(md5 || '').slice(0, 8);
+  let lastError = 'unknown error';
+  let attemptsMade = 0;
+  for (let attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt++) {
+    attemptsMade = attempt;
+    try {
+      // Fresh ads page per attempt: get.php keys are short-lived.
+      const getLink = await getDownloadLink(md5);
 
-    const res = await proxyFetch(getLink, {
-      headers: { ...DEFAULT_HEADERS, Referer: `${LIBGEN_BASE}/ads.php?md5=${md5}` },
-      redirect: 'follow',
-    });
+      const res = await proxyFetch(getLink, {
+        headers: { ...DEFAULT_HEADERS, Referer: `${LIBGEN_BASE}/ads.php?md5=${md5}` },
+        redirect: 'follow',
+      });
 
-    if (!res.ok) {
-      return { response: null, error: `Download failed: HTTP ${res.status}` };
-    }
-
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    if (contentType.includes('text/html')) {
-      const html = await res.text();
-      if (html.includes('404') || html.includes('not found')) {
-        return { response: null, error: 'File not found on server' };
+      if (!res.ok) {
+        try { await res.text(); } catch (_) { /* drain error body */ }
+        lastError = `get.php (stage 2) returned HTTP ${res.status} ${res.statusText || ''} for md5=${short}`;
+        if (!DOWNLOAD_RETRY_STATUSES.has(res.status)) break;
+      } else {
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('text/html')) {
+          const html = await res.text();
+          if (html.includes('404') || html.includes('not found')) {
+            return { response: null, error: `file not found upstream for md5=${short} (get.php returned a 404 page)`, attempts: attempt };
+          }
+          lastError = `get.php returned HTML instead of the file for md5=${short} (likely an upstream bot-check page)`;
+        } else {
+          return { response: res, error: null, attempts: attempt };
+        }
       }
-      return { response: null, error: 'Download returned HTML instead of file.' };
+    } catch (err) {
+      lastError = err.message.includes(short) ? err.message : `${err.message} (md5=${short})`;
+      console.error(`[Download] Attempt ${attempt}/${DOWNLOAD_MAX_ATTEMPTS} failed: ${err.message}`);
     }
-
-    return { response: res, error: null };
-  } catch (err) {
-    console.error(`[Download] Error:`, err.message);
-    return { response: null, error: `Download error: ${err.message}` };
+    if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
+      const wait = downloadBackoffMs(attempt - 1);
+      console.log(`[Download] Retrying md5=${short} in ${wait}ms after: ${lastError}`);
+      await sleep(wait);
+    }
   }
+  return { response: null, error: `Download failed after ${attemptsMade} attempt(s): ${lastError}`, attempts: attemptsMade };
 }
 
 // ══════════════════════════════════════════════════════════════

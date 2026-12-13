@@ -217,7 +217,7 @@ app.get('/libgen/dl/:md5', async (req, res) => {
 
     if (upstream.error) {
       console.error(`[Download Error] ${upstream.error}`);
-      return res.status(502).json({ error: upstream.error });
+      return res.status(502).json({ error: upstream.error, attempts: upstream.attempts || 1, md5 });
     }
 
     const response = upstream.response;
@@ -245,7 +245,7 @@ app.get('/libgen/dl/:md5', async (req, res) => {
     });
   } catch (err) {
     console.error('[Download Error]', err.message);
-    res.status(502).send(`Download failed: ${err.message}`);
+    res.status(502).send(`Download failed for md5=${md5}: ${err.message}`);
   }
 });
 
