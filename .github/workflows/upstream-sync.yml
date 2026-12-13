@@ -2,9 +2,9 @@ name: Sync Upstream Repo
 
 on:
   schedule:
-    # Runs once every day at 00:00 UTC
-    - cron: '0 0 * * *'
-  workflow_dispatch: # Allows manual trigger from the Actions tab
+    # Checks every 15 minutes
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -24,6 +24,5 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/Dking08/cOPDSzlib.git
           git fetch upstream
-          # Adjust 'main' if the upstream default branch is 'master'
-          git merge upstream/main --no-edit
-          git push origin main
+          git merge upstream/master --no-edit
+          git push origin master
