@@ -1,5 +1,6 @@
 const express = require('express');
-const { Readable } = require('stream');
+const { Readable, Transform } = require('stream');
+const crypto = require('crypto');
 const path = require('path');
 const {
   fetchSearchPage,
@@ -237,11 +238,33 @@ app.get('/libgen/dl/:md5', async (req, res) => {
 
     auth.trackDownload();
 
+    // Verify the bytes against the MD5 the book is indexed by, while streaming.
+    // On mismatch the connection is aborted so the client discards the file
+    // instead of saving a corrupt book as if it downloaded fine.
+    const hash = crypto.createHash('md5');
+    const hasher = new Transform({
+      transform(chunk, _enc, cb) {
+        hash.update(chunk);
+        cb(null, chunk);
+      },
+    });
+    hasher.on('finish', () => {
+      const actual = hash.digest('hex');
+      if (actual.toLowerCase() !== String(md5).toLowerCase()) {
+        console.error(`[Download] MD5 mismatch for md5=${md5}: expected ${String(md5).toLowerCase()}, got ${actual} - aborting download`);
+        res.destroy();
+      } else {
+        console.log(`[Download] MD5 verified for md5=${md5}`);
+      }
+    });
+
     const readable = Readable.fromWeb(response.body);
-    readable.pipe(res);
+    readable.pipe(hasher).pipe(res);
     readable.on('error', (err) => {
       console.error('[Download Stream Error]', err.message);
+      hasher.destroy();
       if (!res.headersSent) res.status(500).end();
+      else res.destroy();
     });
   } catch (err) {
     console.error('[Download Error]', err.message);
