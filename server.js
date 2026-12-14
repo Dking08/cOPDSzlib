@@ -1,5 +1,6 @@
 const express = require('express');
 const { Readable, Transform } = require('stream');
+const { pipeline } = require('stream/promises');
 const crypto = require('crypto');
 const path = require('path');
 const {
@@ -240,34 +241,37 @@ app.get('/libgen/dl/:md5', async (req, res) => {
 
     // Verify the bytes against the MD5 the book is indexed by, while streaming.
     // On mismatch the connection is aborted so the client discards the file
-    // instead of saving a corrupt book as if it downloaded fine.
+    // instead of saving a corrupt file as if it downloaded fine. pipeline()
+    // also propagates source, transform, and client-disconnect errors safely.
     const hash = crypto.createHash('md5');
     const hasher = new Transform({
       transform(chunk, _enc, cb) {
         hash.update(chunk);
         cb(null, chunk);
       },
-    });
-    hasher.on('finish', () => {
-      const actual = hash.digest('hex');
-      if (actual.toLowerCase() !== String(md5).toLowerCase()) {
-        console.error(`[Download] MD5 mismatch for md5=${md5}: expected ${String(md5).toLowerCase()}, got ${actual} - aborting download`);
-        res.destroy();
-      } else {
+      flush(cb) {
+        const actual = hash.digest('hex');
+        if (actual.toLowerCase() !== String(md5).toLowerCase()) {
+          const error = new Error(`MD5 mismatch for md5=${md5}: expected ${String(md5).toLowerCase()}, got ${actual}`);
+          error.code = 'ERR_DOWNLOAD_MD5_MISMATCH';
+          console.error(`[Download] ${error.message} - aborting download`);
+          cb(error);
+          return;
+        }
         console.log(`[Download] MD5 verified for md5=${md5}`);
-      }
+        cb();
+      },
     });
 
     const readable = Readable.fromWeb(response.body);
-    readable.pipe(hasher).pipe(res);
-    readable.on('error', (err) => {
-      console.error('[Download Stream Error]', err.message);
-      hasher.destroy();
-      if (!res.headersSent) res.status(500).end();
-      else res.destroy();
-    });
+    await pipeline(readable, hasher, res);
   } catch (err) {
     console.error('[Download Error]', err.message);
+    if (res.destroyed) return;
+    if (res.headersSent) {
+      res.destroy(err);
+      return;
+    }
     res.status(502).send(`Download failed for md5=${md5}: ${err.message}`);
   }
 });
@@ -285,9 +289,11 @@ app.get('/opds/cover', async (req, res) => {
     res.set('Cache-Control', 'public, max-age=86400');
 
     const readable = Readable.fromWeb(upstream.body);
-    readable.pipe(res);
+    await pipeline(readable, res);
   } catch (err) {
     console.error('[Cover Error]', err.message);
+    if (res.destroyed) return;
+    if (res.headersSent) return res.destroy(err);
     res.status(502).send('Cover fetch failed');
   }
 });
