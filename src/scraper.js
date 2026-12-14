@@ -10,6 +10,7 @@
  */
 
 const cheerio = require('cheerio');
+const { Agent } = require('undici');
 
 // ── Configuration ─────────────────────────────────────────────
 
@@ -23,6 +24,19 @@ const DEFAULT_HEADERS = {
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   'Accept-Language': 'en-US,en;q=0.9',
 };
+
+// Undici's default body timeout is 5 minutes. Some upstream mirrors/CDNs can
+// pause for longer while serving large files, so allow a longer idle interval
+// for downloads. This is an inactivity timeout between chunks, not a total
+// download-duration limit. Override with DOWNLOAD_BODY_TIMEOUT_MS if needed.
+const configuredDownloadBodyTimeout = Number.parseInt(process.env.DOWNLOAD_BODY_TIMEOUT_MS || '', 10);
+const DOWNLOAD_BODY_TIMEOUT_MS = Number.isFinite(configuredDownloadBodyTimeout) && configuredDownloadBodyTimeout > 0
+  ? configuredDownloadBodyTimeout
+  : 15 * 60 * 1000;
+
+const downloadDispatcher = new Agent({
+  bodyTimeout: DOWNLOAD_BODY_TIMEOUT_MS,
+});
 
 // Optional proxy support
 let proxyAgent = null;
@@ -234,10 +248,16 @@ async function fetchDownload(md5) {
       // Fresh ads page per attempt: get.php keys are short-lived.
       const getLink = await getDownloadLink(md5);
 
-      const res = await proxyFetch(getLink, {
+      const downloadOptions = {
         headers: { ...DEFAULT_HEADERS, Referer: `${LIBGEN_BASE}/ads.php?md5=${md5}` },
         redirect: 'follow',
-      });
+      };
+
+      // The custom dispatcher is for native fetch/Undici. The optional
+      // node-fetch proxy path uses its configured proxy agent instead.
+      if (!proxyAgent) downloadOptions.dispatcher = downloadDispatcher;
+
+      const res = await proxyFetch(getLink, downloadOptions);
 
       if (!res.ok) {
         try { await res.text(); } catch (_) { /* drain error body */ }
